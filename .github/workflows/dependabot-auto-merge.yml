@@ -1,0 +1,203 @@
+name: Dependabot Auto-Merge
+
+on:
+  workflow_run:
+    workflows: ["Test Docker Build (PR)"]
+    types: [completed]
+
+permissions:
+  contents: write
+  pull-requests: write
+  checks: read
+
+concurrency:
+  group: dependabot-auto-merge-${{ github.event.workflow_run.head_branch }}
+  cancel-in-progress: false
+
+jobs:
+  auto-merge:
+    name: Auto-Merge Dependabot PR
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      startsWith(github.event.workflow_run.head_branch, 'dependabot/')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify checks, approve, and squash-merge Dependabot PR
+        uses: actions/github-script@v8
+        with:
+          github-token: ${{ secrets.IAC_PAT || secrets.GITHUB_TOKEN }}
+          script: |
+            const { owner, repo } = context.repo;
+            const headSha = context.payload.workflow_run.head_sha;
+            const headBranch = context.payload.workflow_run.head_branch;
+            const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+            let pr = null;
+            const assoc = await github.rest.repos.listPullRequestsAssociatedWithCommit({
+              owner,
+              repo,
+              commit_sha: headSha,
+              per_page: 20,
+            });
+            pr = (assoc.data || []).find((p) => p.state === 'open' && p.head?.sha === headSha);
+            if (!pr) {
+              const openPrs = await github.paginate(github.rest.pulls.list, {
+                owner,
+                repo,
+                state: 'open',
+                per_page: 100,
+              });
+              pr = openPrs.find((p) => p.head?.sha === headSha);
+            }
+            if (!pr) {
+              core.info(`No open PR found for commit ${headSha} (${headBranch}); skipping.`);
+              return;
+            }
+
+            if (
+              pr.state !== 'open' ||
+              pr.draft ||
+              pr.base?.ref !== 'main' ||
+              pr.user?.login !== 'dependabot[bot]' ||
+              !pr.head?.ref?.startsWith('dependabot/') ||
+              pr.head?.sha !== headSha
+            ) {
+              core.info(
+                `PR #${pr.number} does not match Dependabot auto-merge criteria (author=${pr.user?.login}, base=${pr.base?.ref}, head=${pr.head?.ref}, draft=${pr.draft}). Skipping.`
+              );
+              return;
+            }
+
+            const allowedConclusions = new Set(['success', 'skipped', 'neutral']);
+            for (let attempt = 1; attempt <= 7; attempt++) {
+              const checkRuns = await github.paginate(github.rest.checks.listForRef, {
+                owner,
+                repo,
+                ref: headSha,
+                per_page: 100,
+              });
+              const relevantChecks = checkRuns.filter((c) => c.name !== 'Auto-Merge Dependabot PR');
+
+              const failed = relevantChecks.filter(
+                (c) => c.status === 'completed' && !allowedConclusions.has(c.conclusion)
+              );
+              if (failed.length > 0) {
+                core.info(
+                  `Check(s) failed on PR #${pr.number}: ${failed.map((c) => `${c.name}=${c.conclusion}`).join(', ')}. Aborting merge.`
+                );
+                return;
+              }
+
+              const pending = relevantChecks.filter((c) => c.status !== 'completed');
+              if (pending.length === 0) {
+                core.info(`All ${relevantChecks.length} check run(s) completed cleanly for PR #${pr.number}.`);
+                break;
+              }
+
+              if (attempt > 6) {
+                core.info(
+                  `Timed out waiting for sibling check(s) on PR #${pr.number}: ${pending.map((c) => `${c.name}(${c.status})`).join(', ')}. Exiting cleanly.`
+                );
+                return;
+              }
+              core.info(
+                `Waiting 15s for pending check(s) (${attempt}/6): ${pending.map((c) => c.name).join(', ')}`
+              );
+              await sleep(15000);
+            }
+
+            const combined = await github.rest.repos.getCombinedStatusForRef({
+              owner,
+              repo,
+              ref: headSha,
+            });
+            if ((combined.data.statuses || []).length > 0 && combined.data.state !== 'success') {
+              core.info(`Combined commit status is '${combined.data.state}'; aborting merge.`);
+              return;
+            }
+
+            let freshPr = null;
+            for (let i = 0; i < 6; i++) {
+              const resp = await github.rest.pulls.get({
+                owner,
+                repo,
+                pull_number: pr.number,
+              });
+              freshPr = resp.data;
+              if (freshPr.state !== 'open' || freshPr.merged) {
+                core.info(`PR #${pr.number} is already closed/merged.`);
+                return;
+              }
+              if (freshPr.head?.sha !== headSha) {
+                core.info(`PR #${pr.number} head SHA changed to ${freshPr.head?.sha}; skipping.`);
+                return;
+              }
+              if (freshPr.mergeable !== null) {
+                break;
+              }
+              if (i < 5) {
+                await sleep(3000);
+              }
+            }
+
+            if (freshPr.mergeable === false) {
+              core.info(`PR #${pr.number} has merge conflicts (mergeable=false). Checking comments before requesting rebase.`);
+              const comments = await github.paginate(github.rest.issues.listComments, {
+                owner,
+                repo,
+                issue_number: pr.number,
+                per_page: 100,
+              });
+              const lastComment = comments[comments.length - 1];
+              if (!lastComment || !lastComment.body || !lastComment.body.includes('@dependabot rebase')) {
+                await github.rest.issues.createComment({
+                  owner,
+                  repo,
+                  issue_number: pr.number,
+                  body: '@dependabot rebase',
+                });
+                core.info(`Posted @dependabot rebase comment on PR #${pr.number}.`);
+              } else {
+                core.info(`Latest comment on PR #${pr.number} already requests @dependabot rebase.`);
+              }
+              return;
+            }
+
+            try {
+              await github.rest.pulls.createReview({
+                owner,
+                repo,
+                pull_number: pr.number,
+                commit_id: headSha,
+                event: 'APPROVE',
+                body: 'Auto-approved: all required CI checks passed.',
+              });
+              core.info(`Approved PR #${pr.number} at ${headSha.slice(0, 7)}.`);
+            } catch (err) {
+              core.warning(`Could not approve PR #${pr.number}: ${err.message}`);
+            }
+
+            const backoffs = [5000, 10000, 15000];
+            for (let attempt = 0; attempt <= backoffs.length; attempt++) {
+              try {
+                const mergeResp = await github.rest.pulls.merge({
+                  owner,
+                  repo,
+                  pull_number: pr.number,
+                  sha: headSha,
+                  merge_method: 'squash',
+                });
+                core.info(`Successfully squash-merged PR #${pr.number}: ${mergeResp.data.message}`);
+                return;
+              } catch (err) {
+                const status = err.status || err.response?.status;
+                if ((status === 405 || status === 409) && attempt < backoffs.length) {
+                  const waitMs = backoffs[attempt];
+                  core.warning(`Merge attempt ${attempt + 1} hit HTTP ${status} (${err.message}); retrying in ${waitMs / 1000}s...`);
+                  await sleep(waitMs);
+                  continue;
+                }
+                throw err;
+              }
+            }
