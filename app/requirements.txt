@@ -4,7 +4,7 @@ Pillow
 reportlab
 pycups
 
-certifi==2026.2.25
+certifi==2026.10.18
 configobj==5.0.9
 cryptography==50.0.0
 
